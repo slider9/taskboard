@@ -636,6 +636,25 @@ pub fn shut_down(dir: &Path, m: &Manifest) -> bool {
     stopped && running_under(dir, APP_EXE).iter().all(|&p| p == me) && running_under(dir, DAEMON_EXE).is_empty()
 }
 
+/// Paints the system-drawn title bar of `hwnd` dark or light. Windows 10 keeps drawing the old one
+/// until the window's active state changes, so it flips that state and back, which redraws it.
+/// Before Windows 10 20H1 the attribute was 19, not 20 (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+pub fn dark_caption(hwnd: isize, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SendMessageW, WM_NCACTIVATE};
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    let on: windows_sys::core::BOOL = dark.into();
+    let set = |attribute: i32| unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const on).cast(), size_of_val(&on) as u32) };
+    if set(DWMWA_USE_IMMERSIVE_DARK_MODE) < 0 {
+        set(19);
+    }
+    unsafe {
+        let active = (GetForegroundWindow() == hwnd) as usize;
+        SendMessageW(hwnd, WM_NCACTIVATE, 1 - active, 0);
+        SendMessageW(hwnd, WM_NCACTIVATE, active, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

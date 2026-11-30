@@ -334,6 +334,36 @@ pub fn startup_mode(system_dark: bool) -> ThemeMode {
     pinned.unwrap_or(if system_dark { ThemeMode::Dark } else { ThemeMode::Light })
 }
 
+/// Windows: the system draws a window's title bar, and GPUI paints it in the system's light or dark
+/// (at creation and on each switch). Paint it in the app's mode instead, so a pinned theme reaches
+/// it too. macOS: nothing; the content runs up under the traffic lights.
+pub fn follow_caption(window: &Window) {
+    #[cfg(windows)]
+    {
+        paint_caption(window);
+        // GPUI repaints the caption in the system's mode after it tells observers, so paint ours
+        // once it's done.
+        window
+            .observe_window_appearance(|window, cx| {
+                window.spawn(cx, async |cx| cx.update(|window, _| paint_caption(window))).detach();
+            })
+            .detach();
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+#[cfg(windows)]
+fn paint_caption(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let system_dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        crate::win::dark_caption(h.hwnd.get(), startup_mode(system_dark) == ThemeMode::Dark);
+    }
+}
+
 /// The mode `TASKBOARD_THEME` or config.toml's `theme` pins, in that order; `None` follows the system.
 fn pinned_mode(env: Option<&str>, config: AppTheme) -> Option<ThemeMode> {
     match env {

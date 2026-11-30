@@ -237,6 +237,7 @@ fn main() {
         let handle = cx
             .open_window(opts, |window, cx| {
                 hidden::attach_main(window, cx);
+                theme::follow_caption(window);
                 cx.new(|cx| app::MainWindow::new(b, window, cx))
             })
             .expect("open main window");
