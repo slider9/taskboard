@@ -16,8 +16,13 @@ struct Board {
 }
 
 fn board() -> Board {
+    board_with(|_| {})
+}
+
+fn board_with(set: impl FnOnce(&mut Config)) -> Board {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::for_tests(dir.path());
+    set(&mut cfg);
     cfg.pr.watch = true;
     cfg.pr.wake = true;
     cfg.pr.agents_merge = Some(true);
@@ -391,6 +396,148 @@ fn the_base_of_an_open_head_merge_stack_is_told_of_a_move_only_once_the_stack_me
     b.app.db.x("UPDATE tasks SET pr_state = 'MERGED', pr_phase = 'merged' WHERE id = ?", p![kid]).unwrap();
     assert_eq!(follow(&b), 1, "the move it missed reaches it once the child has merged into it");
     assert!(last_prompt(&b).contains("git rebase --onto origin/feat/base h1 <your branch>"), "{}", last_prompt(&b));
+}
+
+/// A commit on `parent` in the project's repo.
+fn commit_on(b: &Board, parent: &str, msg: &str) -> String {
+    let repo = b.dir.path().join("webapp");
+    sh(&repo, &["-c", "user.email=t@example.com", "-c", "user.name=T", "commit-tree", "HEAD^{tree}", "-p", parent, "-m", msg])
+}
+
+/// The base task's PR merges into main with its head at `head`, and the repo's copy of origin's main
+/// is at `origin_main`.
+fn merge_base(b: &Board, base: i64, head: &str, origin_main: &str) {
+    sh(&b.dir.path().join("webapp"), &["update-ref", "refs/remotes/origin/main", origin_main]);
+    b.app
+        .db
+        .x(
+            "UPDATE tasks SET pr_state = 'MERGED', pr_phase = 'merged', pr_flow = json_set(pr_flow, '$.head', ?, '$.rec.base', 'main') WHERE id = ?",
+            p![head, base],
+        )
+        .unwrap();
+}
+
+fn follow_record(b: &Board, id: i64, base: i64) -> Value {
+    let flow: Value = serde_json::from_str(&b.t(id).st("pr_flow")).unwrap();
+    flow["follow"][base.to_string()].clone()
+}
+
+fn kept_note(b: &Board, id: i64) -> bool {
+    log_of(b, id).iter().any(|t| t.contains("already holds it, so it wasn't asked to rebase"))
+}
+
+#[test]
+fn a_merged_base_the_branch_already_holds_sends_no_rebase_under_the_conflicts_policy() {
+    let b = board();
+    let (held, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let visits = b.visits();
+    let merge = commit_on(&b, &held, "Merge feat/base");
+    merge_base(&b, base, &held, &merge);
+    assert_eq!(follow(&b), 0, "a rebase would only rewrite its commits and start its builds again");
+    assert_eq!(b.visits(), visits);
+    assert!(kept_note(&b, id), "{:?}", log_of(&b, id));
+    assert_eq!(follow_record(&b, id, base)["merged"], json!(true), "the merge is recorded");
+    assert_eq!(follow(&b), 0);
+    assert_eq!(b.visits(), visits);
+}
+
+#[test]
+fn a_merged_base_the_branch_already_holds_still_sends_the_rebase_under_the_moved_policy() {
+    let b = board_with(|c| c.pr.rebase = taskboardd::config::RebasePolicy::Moved);
+    let (held, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let merge = commit_on(&b, &held, "Merge feat/base");
+    merge_base(&b, base, &held, &merge);
+    assert_eq!(follow(&b), 1);
+    let old: String = held.chars().take(12).collect();
+    let prompt = last_prompt(&b);
+    assert!(prompt.contains("was merged.") && prompt.contains(&format!("git rebase --onto origin/<your base, usually main> {old} <your branch>")), "{prompt}");
+    assert!(!kept_note(&b, id));
+}
+
+#[test]
+fn a_merged_base_whose_last_head_the_branch_lacks_still_sends_the_rebase() {
+    let b = board();
+    let (built_on, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &built_on);
+    // It moved and merged between two looks: the child is built on its older tip.
+    let last = commit_on(&b, &built_on, "More base work");
+    merge_base(&b, base, &last, &last);
+    assert_eq!(follow(&b), 1);
+    let old: String = built_on.chars().take(12).collect();
+    let prompt = last_prompt(&b);
+    assert!(prompt.contains("was merged.") && prompt.contains(&format!("git rebase --onto origin/<your base, usually main> {old} <your branch>")), "{prompt}");
+    assert!(!kept_note(&b, id));
+}
+
+#[test]
+fn a_squash_merged_base_sends_the_rebase_once_origin_still_lacks_its_head() {
+    let b = board();
+    let (held, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let visits = b.visits();
+    // Squashed: origin's main has the change in a commit of its own, not the base's head.
+    let squash = stray_commit(&b, "Base (squashed)");
+    merge_base(&b, base, &held, &squash);
+    assert_eq!(follow(&b), 0, "origin's main may not be fetched yet");
+    assert_eq!(follow(&b), 0);
+    assert_eq!(b.visits(), visits);
+    assert_eq!(follow_record(&b, id, base)["merged"], json!(false), "not recorded as merged, so it's looked at again");
+    let long_ago = taskboardd::util::iso(taskboardd::util::now_ts() - 3600.0);
+    b.app
+        .db
+        .x(&format!("UPDATE tasks SET pr_flow = json_set(pr_flow, '$.follow.\"{base}\".merge_seen', ?) WHERE id = ?"), p![long_ago, id])
+        .unwrap();
+    assert_eq!(follow(&b), 1, "still missing after the fetches it waited for: its commits are duplicates to drop");
+    let old: String = held.chars().take(12).collect();
+    assert!(last_prompt(&b).contains(&format!("git rebase --onto origin/<your base, usually main> {old} <your branch>")), "{}", last_prompt(&b));
+    assert!(!kept_note(&b, id));
+    assert_eq!(follow(&b), 0, "and only once");
+}
+
+#[test]
+fn a_merge_not_yet_fetched_is_kept_once_the_fetch_shows_it() {
+    let b = board();
+    let (held, stale) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let visits = b.visits();
+    merge_base(&b, base, &held, &stale);
+    assert_eq!(follow(&b), 0);
+    let merge = commit_on(&b, &held, "Merge feat/base");
+    sh(&b.dir.path().join("webapp"), &["update-ref", "refs/remotes/origin/main", &merge]);
+    assert_eq!(follow(&b), 0);
+    assert_eq!(b.visits(), visits);
+    assert!(kept_note(&b, id), "{:?}", log_of(&b, id));
+    assert_eq!(follow_record(&b, id, base)["merged"], json!(true));
+    assert!(follow_record(&b, id, base).get("merge_seen").is_none());
+}
+
+#[test]
+fn a_kept_merge_is_noted_once_even_while_another_base_s_move_waits_to_be_told() {
+    let b = board();
+    let (held, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let other = api::dispatch(&b.app, "POST", "/tasks", &Query::new(), &json!({"title": "Other", "project": "webapp"})).unwrap()["id"].as_i64().unwrap();
+    let flow = json!({"head": held, "rec": {"branch": "feat/other"}}).to_string();
+    b.app.db.x("UPDATE tasks SET status = 'done', pr_flow = ? WHERE id = ?", p![flow, other]).unwrap();
+    b.app.db.x("UPDATE tasks SET waits_for = ? WHERE id = ?", p![json!([base, other]).to_string(), id]).unwrap();
+    assert_eq!(follow(&b), 0, "the first look at the other base");
+    let merge = commit_on(&b, &held, "Merge feat/base");
+    merge_base(&b, base, &held, &merge);
+    move_base(&b, other, &commit_on(&b, &held, "More other work"));
+    // A visit under way: the other base's move can't be told yet, so nothing is recorded.
+    b.app.db.insert("jobs", fields!["kind" => "agent", "purpose" => "pr", "task_id" => id, "state" => "pending", "args" => "{}"]).unwrap();
+    let notes = |b: &Board| log_of(b, id).iter().filter(|t| t.contains("already holds it, so it wasn't asked to rebase")).count();
+    assert_eq!(follow(&b), 0);
+    assert_eq!(follow(&b), 0);
+    assert_eq!(notes(&b), 0, "noted only with the record it goes with");
+    b.app.db.x("UPDATE jobs SET state = 'done' WHERE purpose = 'pr'", p![]).unwrap();
+    assert_eq!(follow(&b), 1, "the other base's move is told");
+    assert!(!last_prompt(&b).contains("was merged."), "{}", last_prompt(&b));
+    assert_eq!(notes(&b), 1);
+    assert_eq!(follow(&b), 0);
+    assert_eq!(notes(&b), 1, "and only once");
 }
 
 #[test]
