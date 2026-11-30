@@ -801,6 +801,7 @@ pub fn follow_ups(app: &App) -> Result<i64> {
         let mut notes = vec![];
         let mut diverged = vec![];
         let mut caught_up = vec![];
+        let mut kept = vec![];
         let mut held = None;
         for n in deps(&t) {
             let other = board::find_task(app, Some(n))?;
@@ -839,13 +840,7 @@ pub fn follow_ups(app: &App) -> Result<i64> {
                     if before["diverged"] == true {
                         caught_up.push(other.clone());
                     }
-                    board::log_event(
-                        app,
-                        t.id(),
-                        board::BOARD,
-                        "note",
-                        &format!("{} merged and this task's branch already holds it, so it wasn't asked to rebase", rf("task", other.id())),
-                    )?;
+                    kept.push(other.id());
                 }
                 Follow::NotYet => {
                     let seen = before.get("merge_seen").filter(|v| v.is_string()).cloned().unwrap_or_else(|| json!(now_iso()));
@@ -892,6 +887,10 @@ pub fn follow_ups(app: &App) -> Result<i64> {
         }
         for other in &diverged {
             flag_diverged(app, &t, other)?;
+        }
+        for id in &kept {
+            let line = format!("{} merged and this task's branch already holds it, so it wasn't asked to rebase", rf("task", *id));
+            board::log_event(app, t.id(), board::BOARD, "note", &line)?;
         }
         let mut merged = seen.clone();
         for (k, v) in changes {

@@ -514,6 +514,33 @@ fn a_merge_not_yet_fetched_is_kept_once_the_fetch_shows_it() {
 }
 
 #[test]
+fn a_kept_merge_is_noted_once_even_while_another_base_s_move_waits_to_be_told() {
+    let b = board();
+    let (held, _) = child_repo(&b);
+    let (id, base) = waits_on_base(&b, &held);
+    let other = api::dispatch(&b.app, "POST", "/tasks", &Query::new(), &json!({"title": "Other", "project": "webapp"})).unwrap()["id"].as_i64().unwrap();
+    let flow = json!({"head": held, "rec": {"branch": "feat/other"}}).to_string();
+    b.app.db.x("UPDATE tasks SET status = 'done', pr_flow = ? WHERE id = ?", p![flow, other]).unwrap();
+    b.app.db.x("UPDATE tasks SET waits_for = ? WHERE id = ?", p![json!([base, other]).to_string(), id]).unwrap();
+    assert_eq!(follow(&b), 0, "the first look at the other base");
+    let merge = commit_on(&b, &held, "Merge feat/base");
+    merge_base(&b, base, &held, &merge);
+    move_base(&b, other, &commit_on(&b, &held, "More other work"));
+    // A visit under way: the other base's move can't be told yet, so nothing is recorded.
+    b.app.db.insert("jobs", fields!["kind" => "agent", "purpose" => "pr", "task_id" => id, "state" => "pending", "args" => "{}"]).unwrap();
+    let notes = |b: &Board| log_of(b, id).iter().filter(|t| t.contains("already holds it, so it wasn't asked to rebase")).count();
+    assert_eq!(follow(&b), 0);
+    assert_eq!(follow(&b), 0);
+    assert_eq!(notes(&b), 0, "noted only with the record it goes with");
+    b.app.db.x("UPDATE jobs SET state = 'done' WHERE purpose = 'pr'", p![]).unwrap();
+    assert_eq!(follow(&b), 1, "the other base's move is told");
+    assert!(!last_prompt(&b).contains("was merged."), "{}", last_prompt(&b));
+    assert_eq!(notes(&b), 1);
+    assert_eq!(follow(&b), 0);
+    assert_eq!(notes(&b), 1, "and only once");
+}
+
+#[test]
 fn a_merge_visit_while_pr_builds_are_stopped_is_told_to_ignore_the_checks_not_that_they_are_green() {
     let b = board();
     let id = b.pr_task();
