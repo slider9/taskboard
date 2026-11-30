@@ -835,6 +835,23 @@ pub fn follow_ups(app: &App) -> Result<i64> {
                     now["diverged"] = json!(true);
                 }
                 Follow::Quiet => {}
+                Follow::Kept => {
+                    if before["diverged"] == true {
+                        caught_up.push(other.clone());
+                    }
+                    board::log_event(
+                        app,
+                        t.id(),
+                        board::BOARD,
+                        "note",
+                        &format!("{} merged and this task's branch already holds it, so it wasn't asked to rebase", rf("task", other.id())),
+                    )?;
+                }
+                Follow::NotYet => {
+                    let seen = before.get("merge_seen").filter(|v| v.is_string()).cloned().unwrap_or_else(|| json!(now_iso()));
+                    now = before.clone();
+                    now["merge_seen"] = seen;
+                }
             }
             now["tips"] = json!(tips);
             changes.insert(key, now);
@@ -911,24 +928,50 @@ fn earlier_tips(before: &Value) -> Vec<String> {
 /// The first of `shas` that git, in the task's checkout, finds on the task's branch (locally or at
 /// origin). None when there's no checkout or branch to ask; Some(None) when none of them is on it.
 fn first_on_branch(t: &Row, shas: &[String]) -> Option<Option<String>> {
-    let ctx = board::task_context(t);
-    let worktree = ctx.get("where").and_then(|w| w.get("worktree")).and_then(|v| v.as_str());
-    let dir = [worktree, t.s("repo_path")].into_iter().flatten().find(|d| std::path::Path::new(d).is_dir())?;
+    let ok = git_in(t)?;
     let branch = crate::stack::branch(t).filter(|b| real_branch(b))?;
-    let git = crate::proc::which("git")?;
-    let run = |args: &[&str]| {
-        let mut all: Vec<String> = vec!["-C".into(), dir.into()];
-        all.extend(args.iter().map(|a| a.to_string()));
-        crate::proc::run(&git, &all, None, 5.0).ok().and_then(|o| o.code)
-    };
     let refs: Vec<String> = [format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}")]
         .into_iter()
-        .filter(|r| run(&["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]) == Some(0))
+        .filter(|r| ok(&["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]))
         .collect();
     if refs.is_empty() {
         return None;
     }
-    Some(shas.iter().find(|sha| refs.iter().any(|r| run(&["merge-base", "--is-ancestor", sha, r]) == Some(0))).cloned())
+    Some(shas.iter().find(|sha| refs.iter().any(|r| ok(&["merge-base", "--is-ancestor", sha, r]))).cloned())
+}
+
+/// Runs git in the task's checkout (its worktree, else its repo), saying whether each call exited 0.
+/// None when there's no checkout or no git.
+fn git_in(t: &Row) -> Option<impl Fn(&[&str]) -> bool> {
+    let ctx = board::task_context(t);
+    let worktree = ctx.get("where").and_then(|w| w.get("worktree")).and_then(|v| v.as_str());
+    let dir = [worktree, t.s("repo_path")].into_iter().flatten().find(|d| std::path::Path::new(d).is_dir())?.to_string();
+    let git = crate::proc::which("git")?;
+    Some(move |args: &[&str]| {
+        let mut all: Vec<String> = vec!["-C".into(), dir.clone()];
+        all.extend(args.iter().map(|a| a.to_string()));
+        crate::proc::run(&git, &all, None, 5.0).ok().and_then(|o| o.code) == Some(0)
+    })
+}
+
+/// How long a merge the task's branch holds may wait for origin's base to show it (the board fetches
+/// each repo every few minutes, never while holding the database) before the task is told to rebase.
+const MERGE_SYNC_SECS: f64 = 900.0;
+
+/// Whether a dependency that merged with its head at `head` leaves the task's branch as it should be:
+/// Some(true) when the branch (locally or at origin) holds that head and so does origin's copy of the
+/// branch it merged into, as after a merge commit; Some(false) when the branch holds it but origin's base
+/// doesn't show it, after a squash or rebase merge or before the merge was fetched; None when the branch
+/// lacks it or git can't say.
+fn merge_held(t: &Row, other: &Row, head: &str) -> Option<bool> {
+    if head.is_empty() {
+        return None;
+    }
+    first_on_branch(t, &[head.to_string()])??;
+    let rec_base = jloads_obj(other.s("pr_flow")).get("rec").and_then(|r| r["base"].as_str()).filter(|b| real_branch(b)).map(|b| b.to_string());
+    let base = rec_base.or_else(|| crate::steps::default_base(&t.st("repo_path")))?;
+    let ok = git_in(t)?;
+    Some(ok(&["merge-base", "--is-ancestor", head, &format!("refs/remotes/origin/{base}")]))
 }
 
 /// What a dependency's change asks of the task.
@@ -939,6 +982,12 @@ enum Follow {
     Tell(String),
     /// Its branch holds none of the dependency's heads the board saw, so there's no commit to replay from.
     Diverged,
+    /// The dependency merged and the task's branch already holds what merged, so (unless the rebase
+    /// policy is `moved`) a rebase would only rewrite its commits and start its PR's builds again.
+    Kept,
+    /// The dependency merged and the task's branch holds its head, but origin's base doesn't show it yet:
+    /// left unrecorded as merged, to look again once the repo is fetched.
+    NotYet,
 }
 
 /// What to tell the task about a dependency's change: nothing when its head didn't move and it didn't
@@ -951,7 +1000,15 @@ fn follow_line(app: &App, t: &Row, other: &Row, before: &Value, now: &Value, tip
     if !newly_merged && (is.is_empty() || was == is) {
         return Ok(Follow::Quiet);
     }
-    let base = match (!was.is_empty()).then(|| first_on_branch(t, tips)).flatten() {
+    if newly_merged && prflow::rebase_policy(app, t) != crate::config::RebasePolicy::Moved {
+        let waited_out = before["merge_seen"].as_str().and_then(parse_iso).is_some_and(|at| now_ts() - at >= MERGE_SYNC_SECS);
+        match merge_held(t, other, is) {
+            Some(true) => return Ok(Follow::Kept),
+            Some(false) if !waited_out => return Ok(Follow::NotYet),
+            _ => {}
+        }
+    }
+    let base =match (!was.is_empty()).then(|| first_on_branch(t, tips)).flatten() {
         Some(None) => return Ok(Follow::Diverged),
         Some(Some(found)) => found,
         None => was.to_string(),
