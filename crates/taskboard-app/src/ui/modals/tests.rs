@@ -83,6 +83,39 @@ fn a_link_menus_mark_done_only_asks_until_confirmed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_link_menu_starts_stops_and_pauses(cx: &mut TestAppContext) {
+    let (w, rec) = parity::window(cx);
+    let paths = |rec: &parity::Recording| rec.posts().iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    w.update(cx, |m, _, cx| m.open_link("taskboard://task/T2?do=start", cx)).unwrap();
+    parity::settle(cx);
+    assert_eq!(paths(&rec), ["tasks/T2/start"]);
+    w.update(cx, |m, _, cx| m.open_link("taskboard://task/T2?do=stop", cx)).unwrap();
+    parity::settle(cx);
+    assert_eq!(rec.last("tasks/T2/close-terminal"), Some(json!({"force": false})));
+
+    // A busy terminal asks first.
+    let before = rec.posts().len();
+    w.update(cx, |m, _, cx| m.open_link("taskboard://task/T2?do=stop-busy", cx)).unwrap();
+    parity::settle(cx);
+    w.update(cx, |m, _, _| assert!(matches!(&m.modal, Some(Modal::Finish(f)) if f.ask == Ask::CloseForce))).unwrap();
+    assert_eq!(rec.posts().len(), before, "nothing is closed before the confirm");
+
+    w.update(cx, |m, _, cx| {
+        m.modal = None;
+        m.open_link("taskboard://goal/G1?do=pause", cx)
+    })
+    .unwrap();
+    parity::settle(cx);
+    assert_eq!(rec.posts().last().map(|(p, b)| (p.as_str(), b.clone())), Some(("goals/G1", json!({"paused": true}))));
+    w.update(cx, |m, _, cx| m.open_link("taskboard://goal/G1?do=unpause", cx)).unwrap();
+    parity::settle(cx);
+    assert_eq!(rec.posts().last().map(|(p, b)| (p.as_str(), b.clone())), Some(("goals/G1", json!({"paused": false}))));
+    w.update(cx, |m, _, cx| m.open_link("taskboard://goal/G1?do=run", cx)).unwrap();
+    parity::settle(cx);
+    assert_eq!(rec.posts().last().map(|(p, _)| p.as_str()), Some("goals/G1/run"));
+}
+
+#[gpui_kit::test]
 fn cancel_task_fails_it_as_the_owner(cx: &mut TestAppContext) {
     let (w, rec) = parity::window(cx);
     w.update(cx, |m, _, cx| m.open_link("taskboard://task/T2?do=cancel", cx)).unwrap();

@@ -5,7 +5,8 @@
 #   ./scripts/release.sh 1.2.0-beta.1   a beta, from main or a release/* branch
 #   ./scripts/release.sh v1.2.0-beta.1  the same; one leading v is dropped
 #
-# Pushing the v1.1.0 tag runs .github/workflows/release.yml, which builds,
+# After pushing the v1.1.0 tag this runs .github/workflows/release.yml by hand
+# (gh workflow run; a tag push no longer starts it), which builds,
 # signs and notarizes Taskboard.app and publishes the GitHub release with the
 # DMG attached. The website's Download button reads that release.
 #
@@ -125,5 +126,8 @@ else
   push "$branch" "$tag"
 fi
 
+# Workflows no longer start on a tag push, so start the release one by hand.
+gh workflow run release.yml --repo mrgnhnt96/taskboard --ref main -f "tag=$tag"
+
 echo
-echo "Pushed $tag. The release workflow builds the app and publishes the release."
+echo "Pushed $tag and started the release workflow, which builds the app and publishes the release."
