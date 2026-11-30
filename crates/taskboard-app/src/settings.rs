@@ -53,6 +53,7 @@ pub fn open(backend: Arc<dyn Backend>, cx: &mut App) -> Option<WindowHandle<Sett
     let h = cx
         .open_window(opts, |window, cx| {
             crate::hidden::attach_settings(window, cx);
+            crate::theme::follow_caption(window);
             cx.new(|cx| SettingsWindow::new(backend, window, cx))
         })
         .ok()?;
