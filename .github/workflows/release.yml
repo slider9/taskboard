@@ -1,14 +1,19 @@
 name: Release
 
-# Pushing a version tag (v1.1.0, see scripts/release.sh) builds the Apple
-# Silicon app, signs and notarizes it, packs it in a DMG, builds the Windows
-# installer and update zip, and publishes a GitHub release with all of them.
-# The website's Download button links to the newest release with a DMG. A
-# beta tag (v1.2.0-beta.1) is published as a prerelease, which the website
-# still offers while it's the newest.
+# Run by hand with a version tag that is already pushed (v1.1.0;
+# scripts/release.sh pushes the tag and then dispatches this workflow). It
+# builds the Apple Silicon app, signs and notarizes it, packs it in a DMG,
+# builds the Windows installer and update zip, and publishes a GitHub release
+# with all of them. The website's Download button links to the newest release
+# with a DMG. A beta tag (v1.2.0-beta.1) is published as a prerelease, which
+# the website still offers while it's the newest.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to release, already pushed (v1.1.0 or v1.2.0-beta.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -19,6 +24,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The tag this run releases (was github.ref_name when a tag push started it).
+  RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
   macos:
@@ -28,10 +35,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
 
       # scripts/release.sh wrote this version into every file before tagging.
       - name: Check version matches tag
-        run: ./scripts/set-version.sh --check "${GITHUB_REF_NAME#v}"
+        run: ./scripts/set-version.sh --check "${RELEASE_TAG#v}"
 
       # And the plugin's version from its files.
       - name: Check plugin version matches its files
@@ -74,7 +83,7 @@ jobs:
       - name: Build and sign app
         env:
           TASKBOARD_SIGN_IDENTITY: ${{ vars.DEVELOPER_ID_IDENTITY }}
-        run: packaging/build-app.sh --version "${GITHUB_REF_NAME#v}" --out dist/release
+        run: packaging/build-app.sh --version "${RELEASE_TAG#v}" --out dist/release
 
       # Notarized and stapled before it goes in the DMG, so the ticket
       # travels with the app.
@@ -92,7 +101,7 @@ jobs:
       - name: Make update archive
         id: archive
         run: |
-          name="Taskboard-${GITHUB_REF_NAME#v}.app.tar.gz"
+          name="Taskboard-${RELEASE_TAG#v}.app.tar.gz"
           (cd dist/release && COPYFILE_DISABLE=1 tar -czf "../../$name" Taskboard.app)
           tar -tzf "$name" | grep -q '^Taskboard.app/Contents/Info.plist$'
           echo "file=$name" >> "$GITHUB_OUTPUT"
@@ -102,7 +111,7 @@ jobs:
       - name: Make DMG
         id: dmg
         run: |
-          name="Taskboard-${GITHUB_REF_NAME#v}-macos-arm64"
+          name="Taskboard-${RELEASE_TAG#v}-macos-arm64"
           ./scripts/build-dmg.sh dist/release/Taskboard.app "$name.dmg"
           echo "file=$name.dmg" >> "$GITHUB_OUTPUT"
 
@@ -155,9 +164,11 @@ jobs:
         run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
 
       - name: Check version matches tag
-        run: ./scripts/set-version.sh --check "${GITHUB_REF_NAME#v}"
+        run: ./scripts/set-version.sh --check "${RELEASE_TAG#v}"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -168,7 +179,7 @@ jobs:
           workspaces: ". -> target/package"
 
       - name: Build release folder and zip
-        run: packaging/windows/build.sh --version "${GITHUB_REF_NAME#v}" --out dist/release --zip
+        run: packaging/windows/build.sh --version "${RELEASE_TAG#v}" --out dist/release --zip
 
       - name: Keep the Windows files for the release
         uses: actions/upload-artifact@v4
@@ -194,11 +205,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF_NAME" == *-beta.* ]]; then
+          if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             flags=(--prerelease --latest=false)
           else
             flags=(--latest)
           fi
           ls -l release
-          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" \
-            --title "Taskboard ${GITHUB_REF_NAME#v}" --generate-notes "${flags[@]}"
+          gh release create "$RELEASE_TAG" release/* --repo "$GITHUB_REPOSITORY" \
+            --title "Taskboard ${RELEASE_TAG#v}" --generate-notes "${flags[@]}"

@@ -717,7 +717,8 @@ impl MainWindow {
 
     /// A `taskboard://task/T12` / `goal/G3` / `release/R2` / `session/<id>` link (a clicked notification), or
     /// a web-board route after a `#` (`tasks#/goals/G3`, `#/?task=T6`), as `tb` prints them.
-    /// `task/T12?do=done|cancel` (a terminal link menu) opens the task with its confirm over it.
+    /// `task/T12?do=done|cancel|stop-busy` (a terminal link menu) opens the task with its confirm
+    /// over it; `?do=start|stop` on a task and `?do=run|pause|resume|unpause` on a goal act at once.
     pub fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
         let (path, query) = match rest.split_once('#') {
@@ -733,22 +734,45 @@ impl MainWindow {
         }
         match (kind, arg) {
             ("task", r) if !r.is_empty() => {
-                self.open_task(r.to_uppercase(), cx);
-                // A link menu's Mark done / Cancel task…: only asks; the dialog does it.
-                if let Some(ask) = match param("do") {
+                let r = r.to_uppercase();
+                self.open_task(r.clone(), cx);
+                // A link menu's Mark done / Cancel task… / Stop on a busy terminal: only asks; the
+                // dialog does it. Start and Stop on an idle terminal go at once, as the Task menu's do.
+                let ask = match param("do") {
                     Some("done") => Some(ui::modals::Ask::Done),
                     Some("cancel") => Some(ui::modals::Ask::Cancel),
+                    Some("stop-busy") => Some(ui::modals::Ask::CloseForce),
+                    Some("start") => {
+                        let r2 = r.clone();
+                        self.post(format!("tasks/{r}/start"), json!({"mode": "new"}), cx, move |m, _, cx| m.toast(format!("Starting {r2}"), false, cx));
+                        None
+                    }
+                    Some("stop") => {
+                        let r2 = r.clone();
+                        self.post(format!("tasks/{r}/close-terminal"), json!({"force": false}), cx, move |m, _, cx| m.toast(format!("Closing {r2}’s terminal"), false, cx));
+                        None
+                    }
                     _ => None,
-                } {
-                    self.modal = Some(ui::modals::Modal::finish(r.to_uppercase(), ask));
+                };
+                if let Some(ask) = ask {
+                    self.modal = Some(ui::modals::Modal::finish(r, ask));
                     cx.notify();
                 }
             }
             ("issue", r) if !r.is_empty() => self.open_issue(r.to_uppercase(), cx),
             ("goal" | "goals", r) if !r.is_empty() => {
-                ui::goal::open(self, &r.to_uppercase(), param("view") == Some("backlog"), cx);
+                let r = r.to_uppercase();
+                ui::goal::open(self, &r, param("view") == Some("backlog"), cx);
                 // `#/goals/G3?wave=2`: opened scrolled to wave 2's card.
                 self.goal_page.at_wave = param("wave").and_then(|w| w.parse().ok());
+                // A link menu's Start goal / Pause goal / Resume goal, as its page's buttons do them.
+                match param("do") {
+                    Some("run") => ui::goal::run_goal(self, &r, false, cx),
+                    Some("pause") => ui::goal::set_paused(self, &r, true, cx),
+                    Some("resume") => ui::goal::resume(self, &r, false, false, cx),
+                    Some("unpause") => ui::goal::resume(self, &r, true, false, cx),
+                    _ => {}
+                }
             }
             ("goals", _) => self.open_goals(cx),
             ("idea" | "ideas", r) if !r.is_empty() => ui::idea::open(self, &r.to_uppercase(), cx),
