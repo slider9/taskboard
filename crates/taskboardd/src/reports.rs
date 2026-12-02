@@ -4151,6 +4151,14 @@ pub fn handle(app: &App, body: Value, spooled: bool) -> Result<Value> {
     if let Some(id) = out["waited"].as_i64() {
         give_back_slot(app, id);
     }
+    if r.event == "tb.take" && out["ok"] == true && !spooled {
+        if let Some(text) = r.task().ok().flatten().and_then(|t| reclaim_on_take(app, &t)) {
+            out["context"] = match out["context"].as_str() {
+                Some(had) if !had.is_empty() => json!(format!("{had}\n\n{text}")),
+                _ => json!(text),
+            };
+        }
+    }
     // After the slot given back, which the next task may take. The move is saved by now: a failure
     // here leaves the agent without its text, not the report refused.
     let later = r.line_later.borrow_mut().take();
@@ -4177,6 +4185,28 @@ pub(crate) fn give_back_slot(app: &App, id: i64) {
     if let Err(e) = crate::slots::release_if_clean(app, &t) {
         app.info(format!("worktrees: {} couldn't give back its slot: {}", rf("task", id), e.message));
     }
+}
+
+/// A task taken in a terminal after it gave its worktree slot back (taken back for its PR, a parked
+/// one carrying on) claims a slot again, outside the transaction since it runs git: the terminal's
+/// folder may be the old slot, which the next task may hold by now (B411). What to tell the agent,
+/// or None when it needs no slot or holds one already.
+fn reclaim_on_take(app: &App, t: &Row) -> Option<String> {
+    if t.s("status") == Some("done") || !crate::slots::needs_claim(app, t).unwrap_or(false) {
+        return None;
+    }
+    let tr = rf("task", t.id());
+    let left = format!("{tr} gave its worktree slot back earlier, so the folder this terminal is in may be another task's slot now: change nothing there.");
+    let text = match crate::slots::reclaim(app, t) {
+        Ok(Some(path)) => {
+            let name = crate::slots::held(app, t).ok().flatten().map(|s| format!("slot-{}", s.i0("n"))).unwrap_or_else(|| "a slot".into());
+            format!("{left} The board claimed it {name} again ({path}): cd {path} and work there from now on.")
+        }
+        Ok(None) => return None,
+        Err(e) if e.message == crate::slots::WAIT => format!("{left} The pool is full: run tb slot claim, which waits for a slot and prints the folder to work in."),
+        Err(e) => format!("{left} The board couldn't claim it a slot ({}): run tb slot claim and work in the folder it prints.", e.message),
+    };
+    Some(text)
 }
 
 /// The end a hook gives a spooled report while it sends it in the background (`tb hook Send`); the
