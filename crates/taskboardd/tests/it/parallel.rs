@@ -1276,6 +1276,36 @@ fn review_fixes_reclaim_a_slot_on_the_pushed_branch() {
 }
 
 #[test]
+fn a_task_taken_back_for_its_pr_claims_a_slot_off_the_one_the_next_task_took() {
+    // B411: a submitted task's terminal stays in the slot it gave back. Taken back there for its PR,
+    // it must not carry on in the next task's checkout.
+    let b = new_board();
+    git_repo(&b);
+    let g = b.side_by_side();
+    b.post(&format!("goals/G{g}"), json!({"worktree_base": "origin/main"}));
+    let one = b.task("One", json!({"goal_id": g}));
+    runner::start_queued(&b.app).unwrap();
+    commit_in(&slot(&b, 1), "feature/one", true);
+    b.run_to_done(one, "s1");
+    b.app.db.x("UPDATE tasks SET pr_num = 7, pr_url = 'https://github.com/o/webapp/pull/7', pr_state = 'OPEN' WHERE id = ?", p![one]).unwrap();
+    let next = b.task("Next", json!({"goal_id": g}));
+    runner::start_queued(&b.app).unwrap();
+    assert_eq!(b.start_job(next).st("cwd"), slot(&b, 1), "the next task took slot-1");
+    b.app.db.x("UPDATE worktree_slots SET task_id = ? WHERE n = 1", p![next]).unwrap();
+
+    let out = b.report("tb.take", "s1", json!({"task": format!("T{one}")}));
+    let held = b.app.db.q("SELECT n FROM worktree_slots WHERE task_id = ?", p![one]).unwrap();
+    assert_eq!(held.iter().map(|s| s.i0("n")).collect::<Vec<_>>(), vec![2], "a slot of its own, not slot-1");
+    assert_eq!(slot_row(&b, 1).i("task_id"), Some(next), "slot-1 stays the next task's");
+    assert_eq!(git(Path::new(&slot(&b, 2)), &["rev-parse", "--abbrev-ref", "HEAD"]), "feature/one");
+    let text = out["context"].as_str().unwrap_or("");
+    assert!(text.contains(&format!("cd {}", slot(&b, 2))) && text.contains("change nothing there"), "{text}");
+
+    let again = b.report("tb.take", "s1", json!({"task": format!("T{one}")}));
+    assert!(!again["context"].as_str().unwrap_or("").contains("gave its worktree slot back"), "holding one, it's told nothing more");
+}
+
+#[test]
 fn a_reclaimed_slot_starts_at_the_head_pushed_from_another_worktree() {
     // The owner pushed to the task's branch from a worktree of their own. The slot's local branch stayed
     // at the task's last commit, and a visit that started there would rebase it and push over theirs.

@@ -218,6 +218,34 @@ fn elsewhere_refused(payload: &Value, session: &str, cfg: &Config, cwd: &str) ->
     true
 }
 
+/// `PreToolUse`: refuses an edit, or a git command that changes a checkout (`work_place`), in a
+/// worktree slot another task holds. A terminal stays in the slot its task gave back (at `tb submit`,
+/// or a park), and a task taken back there would otherwise work on in the next task's checkout (B411).
+/// Not a slot, a free one, this task's own, no task or no board: carry on.
+fn taken_slot_refused(payload: &Value, session: &str, cfg: &Config, cwd: &str) -> bool {
+    let Some(place) = slot_place(payload["tool_name"].as_str().unwrap_or(""), &payload["tool_input"], cwd) else { return false };
+    let Some(holder) = slot_holder(cfg, Path::new(&place)) else { return false };
+    let Some(own) = judged(cfg, session, "", |v| v["task"].as_str().filter(|t| *t != holder).map(str::to_string)) else { return false };
+    deny(&taken_slot_refusal(&own, &holder, &place));
+    true
+}
+
+/// Where a call that changes a checkout (`work_place`) works, when that's inside a worktree slot.
+fn slot_place(tool: &str, input: &Value, cwd: &str) -> Option<String> {
+    let place = work_place(tool, input, cwd)?.to_string_lossy().to_string();
+    taskboardd::slots::is_slot(&place).then_some(place)
+}
+
+fn taken_slot_refusal(own: &str, holder: &str, place: &str) -> String {
+    let slot = taskboardd::worktrees::root_of(Some(place)).unwrap_or_else(|| place.to_string());
+    format!(
+        "Refused: {slot} is {holder}'s worktree slot now. {own} gave it back, so nothing of {own}'s belongs \
+         there and a change would land in {holder}'s checkout. Run {tb} slot claim --task {own}, which takes \
+         a slot on {own}'s pushed branch and prints its folder, then cd there and do this again.",
+        tb = tb_path()
+    )
+}
+
 /// A git command that commits, or that moves or rewrites a checkout under everyone working in it:
 /// `switch`, `checkout`, `rebase`, `stash` (its `list` and `show` only read) and `reset`.
 static SHARED_GIT_RE: Lazy<Regex> = Lazy::new(|| {
@@ -1260,13 +1288,14 @@ fn pre_tool_use(payload: &Value, session: &str) -> bool {
             deny(&reason);
             return true;
         }
-        return elsewhere_refused(payload, session, &cfg, cwd.as_deref().unwrap_or(""));
+        let here = cwd.as_deref().unwrap_or("");
+        return taken_slot_refused(payload, session, &cfg, here) || elsewhere_refused(payload, session, &cfg, here);
     }
     let here = cwd.as_deref().unwrap_or("");
     if default_branch_refused(payload, &cfg, here) {
         return true;
     }
-    if elsewhere_refused(payload, session, &cfg, here) || stray_worktree_refused(payload, session, &cfg, here) || shared_branch_refused(payload, session, &cfg, here) || shared_checkout_refused(payload, session, &cfg, here) || fan_out_refused(payload, session, &cfg) {
+    if taken_slot_refused(payload, session, &cfg, here) || elsewhere_refused(payload, session, &cfg, here) || stray_worktree_refused(payload, session, &cfg, here) || shared_branch_refused(payload, session, &cfg, here) || shared_checkout_refused(payload, session, &cfg, here) || fan_out_refused(payload, session, &cfg) {
         return true;
     }
     let opening = opens_pr(tool, &payload["tool_input"]);
@@ -3038,6 +3067,21 @@ mod tests {
         assert_eq!(bash("cd /w/b; git rebase origin/main"), Some(PathBuf::from("/w/b")));
         assert_eq!(bash("git branch --show-current && git diff"), None);
         assert_eq!(work_place("Read", &json!({"file_path": "/w/b/x"}), "/w/a"), None);
+    }
+
+    #[test]
+    fn only_a_change_inside_a_worktree_slot_is_checked_against_the_slot_s_holder() {
+        let slot = "/w/r/.claude/worktrees/slot-5";
+        let bash = |c: &str| slot_place("Bash", &json!({"command": c}), slot);
+        let edit = slot_place("Edit", &json!({"file_path": format!("{slot}/src/x.rs")}), "/w/r");
+        assert_eq!(edit.map(PathBuf::from), Some(PathBuf::from(format!("{slot}/src/x.rs"))));
+        assert_eq!(bash("git reset --hard HEAD").map(PathBuf::from), Some(PathBuf::from(slot)));
+        assert_eq!(bash("git commit -am x").map(PathBuf::from), Some(PathBuf::from(slot)));
+        assert_eq!(bash("git status"), None, "reading changes nothing");
+        assert_eq!(slot_place("Edit", &json!({"file_path": "/w/r/src/x.rs"}), slot), None, "the main checkout is no slot");
+        assert_eq!(slot_place("Edit", &json!({"file_path": "/w/r/.claude/worktrees/fix/x.rs"}), "/w/r"), None, "nor a worktree of another name");
+        let text = taken_slot_refusal("T459", "T461", &format!("{slot}/src/x.rs"));
+        assert!(text.contains("slot-5 is T461's worktree slot now") && text.contains("slot claim --task T459"), "{text}");
     }
 
     fn git_repo(dir: &Path) {
